@@ -127,6 +127,8 @@ class Signup:
     def fingerprint(self):
         from uuid import uuid4
         self.uaid = str(uuid4())
+        # HAR entry 4: uaid cookie on .live.com
+        self.s.cookies.set("uaid", self.uaid, domain=".live.com", path="/")
         cid = "33e01921-4d64-4f8c-a055-5bdaffd5e33d"
         r = self.s.get(f"https://fpt.live.com?session_id={self.uaid}&CustomerId={cid}&PageId=SU")
         log(f"[1b] fpt.live: {r.status_code} cookies={[c for c in self.s.cookies if 'live' in c.domain]}")

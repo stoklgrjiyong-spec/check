@@ -7,21 +7,8 @@ const PROXY = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.
 if (PROXY) {
   const { HttpsProxyAgent } = require('https-proxy-agent');
   const agent = new HttpsProxyAgent(PROXY);
-  for (const mod of ['http', 'https']) {
-    const m = require(mod);
-    for (const fn of ['request', 'get']) {
-      const orig = m[fn];
-      m[fn] = function (...args) {
-        if (args.length && typeof args[0] === 'object' && args[0] !== null && typeof args[0] !== 'function') {
-          args[0] = Object.assign({}, args[0], { agent });
-        } else if (typeof args[0] === 'string' || args[0] instanceof URL) {
-          const opts = typeof args[1] === 'object' && args[1] ? Object.assign({}, args[1], { agent }) : { agent };
-          args[1] = opts;
-        }
-        return orig.apply(this, args);
-      };
-    }
-  }
+  require('http').globalAgent = agent;
+  require('https').globalAgent = agent;
 }
 
 const iframeUrl = process.argv[2];
@@ -69,6 +56,10 @@ const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="px-captc
 
 const w = dom.window;
 setTimeout(() => {
+  try { if (sessionId) {
+    w.document.cookie = '_pxvid=' + sessionId + '; path=/';
+    try { w.localStorage.setItem(APP_ID + '_pxvid', btoa(JSON.stringify({val: sessionId}))); } catch (e) {}
+  } } catch (e) {}
   const s = w.document.createElement('script');
   s.src = `https://client.${u.hostname.split('.').slice(-2).join('.')}/${APP_ID}/main.min.js`;
   w.document.head.appendChild(s);

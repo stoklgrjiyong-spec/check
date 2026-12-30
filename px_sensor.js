@@ -56,6 +56,10 @@ const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="px-captc
 
 const w = dom.window;
 setTimeout(() => {
+  try { if (sessionId) {
+    w.document.cookie = '_pxvid=' + sessionId + '; path=/';
+    try { w.localStorage.setItem(APP_ID + '_pxvid', btoa(JSON.stringify({val: sessionId}))); } catch (e) {}
+  } } catch (e) {}
   const s = w.document.createElement('script');
   s.src = `https://client.${u.hostname.split('.').slice(-2).join('.')}/${APP_ID}/main.min.js`;
   w.document.head.appendChild(s);
