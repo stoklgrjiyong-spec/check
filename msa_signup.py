@@ -135,10 +135,24 @@ class Signup:
         self.s.get(f"https://df.cfp.microsoft.com/Clear.HTML?ctx=Ls1.0&wl=False&session_id={self.uaid}&id={fid}&w=8DF66")
         self.s.post("https://signup.live.com/API/EvaluateExperimentAssignments", json={"clientExperiments": []})
 
+    def _preflight(self, url):
+        h = {
+            "Origin": "https://signup.live.com",
+            "Referer": "https://signup.live.com/",
+            "Accept": "*/*",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "canary,client-request-id,content-type,correlationid,hpgact,hpgid",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "cross-site",
+            "Sec-Fetch-Dest": "empty",
+        }
+        return self.s.options(url, headers=h)
+
     # ---- 2. risk initialize --------------------------------------------
     def risk_initialize(self):
         if not self.uaid:
             self.uaid = str(__import__("uuid").uuid4())
+        self._preflight(f"{AAD}/api/v1.0/risk/initialize")
         r = self.s.post(f"{AAD}/api/v1.0/risk/initialize",
                         headers=self.aad_headers(), json={"continuationToken": ""})
         j = r.json()
@@ -152,16 +166,10 @@ class Signup:
 
     # ---- 3. mint PerimeterX token --------------------------------------
     def mint_px(self, sensor_url):
-        env = dict(os.environ, PX_WAIT=self.a.px_wait,
-                   NODE_PATH=os.path.join(HERE, "pxtest", "node_modules"))
-        out = subprocess.run(["node", SENSOR_JS, sensor_url, "PXzC5j78di"],
-                             capture_output=True, text=True, timeout=60, env=env)
-        if out.stderr.strip():
-            log("[px]", out.stderr.strip()[:300])
-        try:
-            cookies = json.loads(out.stdout.strip().splitlines()[-1])
-        except Exception:
-            raise RuntimeError(f"PX sensor produced no cookies. stdout={out.stdout[:300]}")
+        from minter import mint
+        cookies = mint(sensor_url, mode=self.a.px_mode, wait=self.a.px_wait, log=log)
+        if not cookies.get("_px3"):
+            raise RuntimeError(f"PX mint produced no _px3: {sorted(cookies)}")
         self.px = cookies
         log(f"[3] PX cookies: {sorted(cookies)} (_px3 len={len(cookies.get('_px3',''))})")
         return cookies
@@ -203,6 +211,7 @@ class Signup:
                 "riskProviderMetadata": md, "msaRiskVerifySignature": sig}
         if challenge_solution:
             body["challengeSolution"] = challenge_solution
+        self._preflight(f"{AAD}/api/v1.0/risk/verify")
         r = self.s.post(f"{AAD}/api/v1.0/risk/verify",
                         headers=self.aad_headers(), json=body)
         j = r.json()
@@ -434,6 +443,7 @@ def parse_args():
     ap.add_argument("--country", default="ID")
     ap.add_argument("--birth", default="10:03:2002")
     ap.add_argument("--px-wait", default="6000")
+    ap.add_argument("--px-mode", default="jsdom", choices=["jsdom", "browser"])
     return ap.parse_args()
 
 
