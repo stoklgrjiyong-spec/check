@@ -78,7 +78,12 @@ def unescape_js(s):
 class Signup:
     def __init__(self, args):
         self.a = args
+        px = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
         self.s = requests.Session()
+        if px:
+            self.s.proxies = {"http": px, "https": px}
+            self.s.headers.update({"Connection": "keep-alive"})
+            log(f"[net] using proxy")
         self.s.headers.update({"User-Agent": UA, **CHROME_HEADERS})
         self.uaid = None
         self.hpgid = "200225"
@@ -118,9 +123,22 @@ class Signup:
         log(f"[1] signup page ok, canary={bool(self.canary)} hpgid={self.hpgid}")
         return html
 
+    # ---- 1b. device fingerprint (fpt/cfp) ------------------------------
+    def fingerprint(self):
+        from uuid import uuid4
+        self.uaid = str(uuid4())
+        cid = "33e01921-4d64-4f8c-a055-5bdaffd5e33d"
+        r = self.s.get(f"https://fpt.live.com?session_id={self.uaid}&CustomerId={cid}&PageId=SU")
+        log(f"[1b] fpt.live: {r.status_code} cookies={[c for c in self.s.cookies if 'live' in c.domain]}")
+        self.s.get(f"https://fpt.live.com/Images/Clear.PNG?ctx=jscb1.0&session_id={self.uaid}&CustomerId={cid}&esi=YnVh")
+        fid = str(uuid4())
+        self.s.get(f"https://df.cfp.microsoft.com/Clear.HTML?ctx=Ls1.0&wl=False&session_id={self.uaid}&id={fid}&w=8DF66")
+        self.s.post("https://signup.live.com/API/EvaluateExperimentAssignments", json={"clientExperiments": []})
+
     # ---- 2. risk initialize --------------------------------------------
     def risk_initialize(self):
-        self.uaid = str(__import__("uuid").uuid4())
+        if not self.uaid:
+            self.uaid = str(__import__("uuid").uuid4())
         r = self.s.post(f"{AAD}/api/v1.0/risk/initialize",
                         headers=self.aad_headers(), json={"continuationToken": ""})
         j = r.json()
@@ -301,6 +319,7 @@ class Signup:
         ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
 
         self.load_signup_page()
+        self.fingerprint()
         sensor_url = self.risk_initialize()
         self.mint_px(sensor_url)
 

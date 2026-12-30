@@ -3,6 +3,13 @@
 // Loads client.<host>/<appId>/main.min.js in a jsdom DOM, intercepts all network via
 // jsdom's built-in HTTP client, and prints the resulting cookies as JSON.
 const { JSDOM, CookieJar, VirtualConsole } = require('jsdom');
+const PROXY = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY;
+if (PROXY) {
+  const { HttpsProxyAgent } = require('https-proxy-agent');
+  const agent = new HttpsProxyAgent(PROXY);
+  require('http').globalAgent = agent;
+  require('https').globalAgent = agent;
+}
 
 const iframeUrl = process.argv[2];
 const APP_ID = process.argv[3] || 'PXzC5j78di';

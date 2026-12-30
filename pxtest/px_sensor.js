@@ -3,6 +3,26 @@
 // Loads client.<host>/<appId>/main.min.js in a jsdom DOM, intercepts all network via
 // jsdom's built-in HTTP client, and prints the resulting cookies as JSON.
 const { JSDOM, CookieJar, VirtualConsole } = require('jsdom');
+const PROXY = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY;
+if (PROXY) {
+  const { HttpsProxyAgent } = require('https-proxy-agent');
+  const agent = new HttpsProxyAgent(PROXY);
+  for (const mod of ['http', 'https']) {
+    const m = require(mod);
+    for (const fn of ['request', 'get']) {
+      const orig = m[fn];
+      m[fn] = function (...args) {
+        if (args.length && typeof args[0] === 'object' && args[0] !== null && typeof args[0] !== 'function') {
+          args[0] = Object.assign({}, args[0], { agent });
+        } else if (typeof args[0] === 'string' || args[0] instanceof URL) {
+          const opts = typeof args[1] === 'object' && args[1] ? Object.assign({}, args[1], { agent }) : { agent };
+          args[1] = opts;
+        }
+        return orig.apply(this, args);
+      };
+    }
+  }
+}
 
 const iframeUrl = process.argv[2];
 const APP_ID = process.argv[3] || 'PXzC5j78di';
@@ -50,7 +70,7 @@ const dom = new JSDOM('<!DOCTYPE html><html><head></head><body><div id="px-captc
 const w = dom.window;
 setTimeout(() => {
   const s = w.document.createElement('script');
-  s.src = `https://client.${new URL(iframeUrl).hostname.split('.').slice(-2).join('.')}/${APP_ID}/main.min.js`;
+  s.src = `https://client.${u.hostname.split('.').slice(-2).join('.')}/${APP_ID}/main.min.js`;
   w.document.head.appendChild(s);
 }, 200);
 
