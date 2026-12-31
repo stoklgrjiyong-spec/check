@@ -16,6 +16,9 @@
  *  - com.shopeepay.tcp.tls.a (custom trust manager)
  *  - Huawei secure android common ssl (com.huawei.secure.android.common.ssl.e)
  *
+ * Works with Frida 16 and 17+ (uses Java type names with dots, module-scoped
+ * findExportByName, and avoids removed global Module.findExportByName).
+ *
  * Usage:
  *   frida -U -f com.shopeepay.id -l shopee_pay_ssl_bypass.js --no-pause
  *   (or -U -n ShopeePay for already-running app)
@@ -64,14 +67,14 @@ Java.perform(function () {
         TrustAll = TrustAllImpl.$new();
     });
 
-    // Hook every X509TrustManager.checkServerTrusted (covers app custom TMs too)
+    // Hook X509TrustManager (interface) — covers callers that go through the interface
     safe('X509TrustManager hook', function () {
         var overloads = [
-            ['checkServerTrusted', '(Ljava/security/cert/X509Certificate;[Ljava/lang/String;)V'],
-            ['checkClientTrusted', '(Ljava/security/cert/X509Certificate;[Ljava/lang/String;)V']
+            ['checkServerTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String']],
+            ['checkClientTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String']]
         ];
         overloads.forEach(function (o) {
-            X509TrustManager[o[0]].overload(o[1]).implementation = function () {
+            X509TrustManager[o[0]].overload.apply(X509TrustManager[o[0]], o[1]).implementation = function () {
                 return undefined;
             };
         });
@@ -80,13 +83,13 @@ Java.perform(function () {
     // Extended variants: (chain, authType, Socket) and (chain, authType, SSLEngine)
     safe('X509ExtendedTrustManager hook', function () {
         var sigs = [
-            ['checkServerTrusted', '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;)V'],
-            ['checkServerTrusted', '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljavax/net/ssl/SSLEngine;)V'],
-            ['checkClientTrusted', '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;)V'],
-            ['checkClientTrusted', '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljavax/net/ssl/SSLEngine;)V']
+            ['checkServerTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'java.net.Socket']],
+            ['checkServerTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'javax.net.ssl.SSLEngine']],
+            ['checkClientTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'java.net.Socket']],
+            ['checkClientTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'javax.net.ssl.SSLEngine']]
         ];
         sigs.forEach(function (s) {
-            var ov = X509ExtendedTrustManager[s[0]].overload(s[1]);
+            var ov = X509ExtendedTrustManager[s[0]].overload.apply(X509ExtendedTrustManager[s[0]], s[1]);
             ov.implementation = function () {
                 return undefined;
             };
@@ -97,7 +100,7 @@ Java.perform(function () {
     safe('SSLContext.init hook', function () {
         if (!TrustAll) return;
         var init1 = SSLContext.init.overload(
-            '[Ljavax/net/ssl/KeyManager;', '[Ljavax/net/ssl/TrustManager;', 'Ljava/security/SecureRandom;');
+            '[Ljavax.net.ssl.KeyManager;', '[Ljavax.net.ssl.TrustManager;', 'java.security.SecureRandom');
         init1.implementation = function (km, tm, sr) {
             return init1.call(this, km, [TrustAll], sr);
         };
@@ -105,22 +108,26 @@ Java.perform(function () {
 
     // HttpsURLConnection / HostnameVerifier
     safe('HostnameVerifier hook', function () {
-        var verify = HostnameVerifier.verify.overload('Ljava/lang/String;', 'Ljavax/net/ssl/SSLSession;');
+        var verify = HostnameVerifier.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession');
         verify.implementation = function () {
             return true;
         };
     });
 
     safe('HttpsURLConnection hook', function () {
-        HttpsURLConnection.getDefaultHostnameVerifier.implementation = function () {
-            var v = Java.registerClass({
-                name: 'com.frida.ssl.AlwaysTrueVerifier_' + Date.now(),
-                implements: [HostnameVerifier],
-                methods: {
-                    verify: function () { return true; }
-                }
-            });
-            return v.$new();
+        var Verifier = null;
+        var getter = HttpsURLConnection.getDefaultHostnameVerifier;
+        getter.implementation = function () {
+            if (!Verifier) {
+                Verifier = Java.registerClass({
+                    name: 'com.frida.ssl.AlwaysTrueVerifier',
+                    implements: [HostnameVerifier],
+                    methods: {
+                        verify: function () { return true; }
+                    }
+                });
+            }
+            return Verifier.$new();
         };
         HttpsURLConnection.setDefaultHostnameVerifier.implementation = function () {};
     });
@@ -130,26 +137,30 @@ Java.perform(function () {
     // ------------------------------------------------------------------
     safe('OkHttp3 CertificatePinner.check(String, List)', function () {
         var Pinner = Java.use('okhttp3.CertificatePinner');
-        var checkList = Pinner.check.overload('Ljava/lang/String;', 'Ljava/util/List;');
-        checkList.implementation = function (host, peerCertificates) {
-            log('CertificatePinner.check(List) bypassed for ' + host);
-            return undefined;
-        };
         try {
-            var checkArr = Pinner.check.overload('Ljava/lang/String;', '[Ljava/security/cert/Certificate;');
+            var checkList = Pinner.check.overload('java.lang.String', 'java.util.List');
+            checkList.implementation = function (host, peerCertificates) {
+                log('CertificatePinner.check(List) bypassed for ' + host);
+                return undefined;
+            };
+        } catch (e) {
+            log('CertificatePinner.check(List) not found: ' + e);
+        }
+        try {
+            var checkArr = Pinner.check.overload('java.lang.String', 'java.security.cert.Certificate[]');
             checkArr.implementation = function (host, peerCertificates) {
                 log('CertificatePinner.check(Certificate[]) bypassed for ' + host);
                 return undefined;
             };
         } catch (e) { /* newer okhttp */ }
         try {
-            Pinner.pin.overload('Ljava/security/cert/Certificate;').implementation = function () {
+            Pinner.pin.overload('java.security.cert.Certificate').implementation = function () {
                 return 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
             };
         } catch (e) {}
     });
 
-    // OkHttp Platform / TrustRootIndex (okhttp 3.x / 4.x variants)
+    // OkHttp TrustRootIndex (okhttp 3.x / 4.x variants)
     safe('OkHttp TrustRootIndex', function () {
         try {
             var TR = Java.use('okhttp3.internal.tls.TrustRootIndex');
@@ -159,16 +170,16 @@ Java.perform(function () {
         } catch (e) {}
     });
 
-    // Network Security Config pinning (TrustManagerImpl)
+    // Conscrypt TrustManagerImpl (network security config pinning)
     safe('TrustManagerImpl hook', function () {
         var TMI = Java.use('com.android.org.conscrypt.TrustManagerImpl');
         var verifyChain = TMI.verifyChain.overload(
-            'Ljava/util/List;', 'Ljava/lang/String;', 'Ljava/lang/String;', 'Z');
-        verifyChain.implementation = function (chain, host, clientAuth, trustAnchor) {
+            'java.util.List', 'java.util.List', 'java.lang.String', 'boolean', '[B', '[B');
+        verifyChain.implementation = function (chain, ...rest) {
             return chain;
         };
         var checkServerTrusted = TMI.checkServerTrusted.overload(
-            '[Ljava/security/cert/X509Certificate;', 'Ljava/lang/String;', 'Ljava/lang/String;');
+            'java.security.cert.X509Certificate[]', 'java.lang.String', 'java.lang.String');
         checkServerTrusted.implementation = function (chain, authType, host) {
             return chain;
         };
@@ -177,118 +188,79 @@ Java.perform(function () {
     // ------------------------------------------------------------------
     // 3. ShopeePay / Shopee specific pinning
     // ------------------------------------------------------------------
+    var TM_CHAIN = 'java.security.cert.X509Certificate[]';
+    var TM_AUTH = 'java.lang.String';
+
+    function hookTM(className, methodName, argList) {
+        try {
+            var C = Java.use(className);
+            var fn = C[methodName];
+            if (!fn) return false;
+            var ov = fn.overload.apply(fn, argList);
+            ov.implementation = function () {
+                log(className + '.' + methodName + ' bypassed');
+                return undefined;
+            };
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
     // 3a. ShopeePayTrustManager: public key pin check in gateway certmanager.e
     safe('ShopeePayTrustManager checkServerTrusted', function () {
-        var sppTM = Java.use('com.shopeepay.network.gateway.certmanager.e');
-        sppTM.checkServerTrusted.overload(
-            '[Ljava/security/cert/X509Certificate;', 'Ljava/lang/String;').implementation = function () {
-            log('ShopeePayTrustManager.checkServerTrusted bypassed');
-            return undefined;
-        };
+        hookTM('com.shopeepay.network.gateway.certmanager.e', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3a-bis. certmanager.d (X509ExtendedTrustManager wrapper around e)
     safe('certmanager.d overloads', function () {
-        var d = Java.use('com.shopeepay.network.gateway.certmanager.d');
-        var sigs = [
-            '[Ljava/security/cert/X509Certificate;Ljava/lang/String;',
-            '[Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;',
-            '[Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljavax/net/ssl/SSLEngine;'
-        ];
-        sigs.forEach(function (s) {
-            try {
-                var ov = d.checkServerTrusted.overload(s);
-                ov.implementation = function () { return undefined; };
-            } catch (e) {}
-        });
+        hookTM('com.shopeepay.network.gateway.certmanager.d', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
+        hookTM('com.shopeepay.network.gateway.certmanager.d', 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'java.net.Socket']);
+        hookTM('com.shopeepay.network.gateway.certmanager.d', 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'javax.net.ssl.SSLEngine']);
     });
 
     // 3b. GatewayTrustManagerFactory dispatcher (certmanager.c$a)
     safe('GatewayTrustManagerFactory', function () {
-        var c = Java.use('com.shopeepay.network.gateway.certmanager.c$a');
-        c.checkServerTrusted.overload(
-            '[Ljava/security/cert/X509Certificate;', 'Ljava/lang/String;').implementation = function () {
-            log('GatewayTrustManagerFactory.checkServerTrusted bypassed');
-            return undefined;
-        };
+        hookTM('com.shopeepay.network.gateway.certmanager.c$a', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3c. SPP SDK net CerHelper / SeabankAuthProvider pin check
     safe('CerHelper.innerCheckServerTrusted', function () {
-        var CerHelper = Java.use('com.shopee.bke.biz.spp.sdk.net.CerHelper');
-        CerHelper.innerCheckServerTrusted.overload(
-            '[Ljava/security/cert/X509Certificate;', 'Ljava/lang/String;').implementation = function () {
-            log('CerHelper.innerCheckServerTrusted bypassed');
-            return undefined;
-        };
+        hookTM('com.shopee.bke.biz.spp.sdk.net.CerHelper', 'innerCheckServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
     safe('SeabankAuthProvider.innerCheckServerTrusted', function () {
-        var S = Java.use('com.shopee.bke.biz.twoway.auth.SeabankAuthProvider');
-        S.innerCheckServerTrusted.overload(
-            '[Ljava/security/cert/X509Certificate;', 'Ljava/lang/String;').implementation = function () {
-            log('SeabankAuthProvider.innerCheckServerTrusted bypassed');
-            return undefined;
-        };
+        hookTM('com.shopee.bke.biz.twoway.auth.SeabankAuthProvider', 'innerCheckServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3d. Shopee app network keymanagers (a, d)
     safe('shopee app/network/keymanagers', function () {
         ['com.shopee.app.network.keymanagers.a', 'com.shopee.app.network.keymanagers.d'].forEach(function (cn) {
-            try {
-                var C = Java.use(cn);
-                var sigs = [
-                    '([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V',
-                    '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;)V',
-                    '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljavax/net/ssl/SSLEngine;)V'
-                ];
-                sigs.forEach(function (s) {
-                    try {
-                        C.checkServerTrusted.overload(s).implementation = function () { return undefined; };
-                    } catch (e) {}
-                });
-            } catch (e) {}
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'java.net.Socket']);
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'javax.net.ssl.SSLEngine']);
         });
     });
 
     // 3e. BKE composite trust managers
     safe('BKE CompositeExtendedX509TrustManager', function () {
-        try {
-            var C = Java.use('com.shopee.bke.lib.net.keymanagers.CompositeExtendedX509TrustManager');
-            ['([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V',
-             '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljava/net/Socket;)V',
-             '([Ljava/security/cert/X509Certificate;Ljava/lang/String;Ljavax/net/ssl/SSLEngine;)V'
-            ].forEach(function (s) {
-                try { C.checkServerTrusted.overload(s).implementation = function () { return undefined; }; } catch (e) {}
-            });
-        } catch (e) {}
-        try {
-            var I = Java.use('com.shopee.bke.lib.net.keymanagers.CompositeX509TrustManagerImpl');
-            I.checkServerTrusted.overload('([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V')
-                .implementation = function () { return undefined; };
-        } catch (e) {}
+        hookTM('com.shopee.bke.lib.net.keymanagers.CompositeExtendedX509TrustManager', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
+        hookTM('com.shopee.bke.lib.net.keymanagers.CompositeExtendedX509TrustManager', 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'java.net.Socket']);
+        hookTM('com.shopee.bke.lib.net.keymanagers.CompositeExtendedX509TrustManager', 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'javax.net.ssl.SSLEngine']);
+        hookTM('com.shopee.bke.lib.net.keymanagers.CompositeX509TrustManagerImpl', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3f. ShopeePay TCP TLS custom trust manager
     safe('shopeepay.tcp.tls.a', function () {
-        try {
-            var A = Java.use('com.shopeepay.tcp.tls.a');
-            A.checkServerTrusted.overload('([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V')
-                .implementation = function () { return undefined; };
-        } catch (e) {}
+        hookTM('com.shopeepay.tcp.tls.a', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3g. Huawei secure SSL
     safe('Huawei secure ssl', function () {
-        try {
-            var H = Java.use('com.huawei.secure.android.common.ssl.e');
-            H.checkServerTrusted.overload('([Ljava/security/cert/X509Certificate;Ljava/lang/String;)V')
-                .implementation = function () { return undefined; };
-        } catch (e) {}
+        hookTM('com.huawei.secure.android.common.ssl.e', 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3h. Remote-config flag: let SPP SDK skip SSL pin via SharedPreferences
     safe('SPP_SDK_NET_PASS_SSL_PIN pref', function () {
-        // Write the flag into forbidden_zone_store if possible (best-effort; file may not exist yet)
         var context = null;
         try {
             var ActivityThread = Java.use('android.app.ActivityThread');
@@ -301,6 +273,8 @@ Java.perform(function () {
             editor.putBoolean('SPP_SDK_NET_PASS_SSL_PIN', true);
             editor.apply();
             log('Set forbidden_zone_store/SPP_SDK_NET_PASS_SSL_PIN = true');
+        } else {
+            log('Context not ready; SPP_SDK_NET_PASS_SSL_PIN not set (certmanager.e hook covers it)');
         }
     });
 
@@ -309,35 +283,68 @@ Java.perform(function () {
     // ------------------------------------------------------------------
     // 4. Native (BoringSSL / libshpssdk / libshpssdk_bank) hooks
     // ------------------------------------------------------------------
+    var hookedModules = {};
+
+    // Frida 17 removed Module.findExportByName(name, sym); use module-scoped API
+    // when available, fall back to the legacy static API on Frida 16.
+    function findExport(modName, mod, sym) {
+        try {
+            if (mod && typeof mod.findExportByName === 'function') {
+                var a = mod.findExportByName(sym);
+                if (a) return a;
+            }
+        } catch (e) {}
+        try {
+            if (typeof Module.findExportByName === 'function') {
+                return Module.findExportByName(modName, sym);
+            }
+        } catch (e) {}
+        return null;
+    }
+
     function hookNativeLib(libName) {
-        var mod = Process.findModuleByName(libName);
+        if (hookedModules[libName]) return false;
+        var mod = null;
+        try {
+            mod = Process.findModuleByName(libName);
+        } catch (e) {
+            mod = null;
+        }
         if (!mod) return false;
+
         var hooked = 0;
-        // OpenSSL/BoringSSL certificate verification entry points
+
+        // OpenSSL/BoringSSL certificate verification entry points -> success (1)
         ['SSL_verify_cert_chain', 'X509_verify_cert'].forEach(function (sym) {
-            var addr = Module.findExportByName(libName, sym);
+            var addr = findExport(libName, mod, sym);
             if (!addr) return;
             try {
                 Interceptor.attach(addr, {
                     onLeave: function (retval) {
-                        // force success (1)
                         retval.replace(ptr(1));
                     }
                 });
                 hooked++;
             } catch (e) {}
         });
+
         // SSL_get_verify_result -> X509_V_OK (0)
-        var verifyRes = Module.findExportByName(libName, 'SSL_get_verify_result');
+        var verifyRes = findExport(libName, mod, 'SSL_get_verify_result');
         if (verifyRes) {
             try {
                 Interceptor.attach(verifyRes, {
-                    onLeave: function (retval) { retval.replace(ptr(0)); }
+                    onLeave: function (retval) {
+                        retval.replace(ptr(0));
+                    }
                 });
                 hooked++;
             } catch (e) {}
         }
-        if (hooked > 0) log('Native hooks installed in ' + libName + ' (' + hooked + ')');
+
+        if (hooked > 0) {
+            hookedModules[libName] = true;
+            log('Native hooks installed in ' + libName + ' (' + hooked + ')');
+        }
         return hooked > 0;
     }
 
@@ -351,7 +358,9 @@ Java.perform(function () {
         var timer = setInterval(function () {
             tries++;
             libs.forEach(function (l) {
-                hookNativeLib(l);
+                try {
+                    hookNativeLib(l);
+                } catch (e) {}
             });
             if (tries >= 20) clearInterval(timer);
         }, 500);
