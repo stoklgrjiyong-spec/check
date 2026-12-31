@@ -45,47 +45,13 @@ Java.perform(function () {
     // 1. Generic all-trusting X509TrustManager + hostname verifier
     // ------------------------------------------------------------------
     var X509TrustManager = Java.use('javax.net.ssl.X509TrustManager');
-    var X509ExtendedTrustManager = Java.use('javax.net.ssl.X509ExtendedTrustManager');
-    var SSLContext = Java.use('javax.net.ssl.SSLContext');
     var HostnameVerifier = Java.use('javax.net.ssl.HostnameVerifier');
     var HttpsURLConnection = Java.use('javax.net.ssl.HttpsURLConnection');
 
-    // Build a permissive trust manager.
-    var TrustAll = null;
-    safe('TrustAll init', function () {
-        var TrustAllImpl = Java.registerClass({
-            name: 'com.frida.ssl.TrustAllManager',
-            implements: [X509TrustManager],
-            methods: {
-                checkClientTrusted: function (chain, authType) {},
-                checkServerTrusted: function (chain, authType) {},
-                getAcceptedIssuers: function () {
-                    return Java.array('java.security.cert.X509Certificate', []);
-                }
-            }
-        });
-        TrustAll = TrustAllImpl.$new();
-    });
-
-    // Force SSLContext.init to always use our trust-all manager.
-    // Also give TrustAll an X509ExtendedTrustManager implementation so that
-    // contexts/OkHttp builders expecting extended methods work.
-    safe('SSLContext.init hook', function () {
-        if (!TrustAll) return;
-        var init1 = SSLContext.init.overload(
-            '[Ljavax.net.ssl.KeyManager;', '[Ljavax.net.ssl.TrustManager;', 'java.security.SecureRandom');
-        init1.implementation = function (km, tm, sr) {
-            return init1.call(this, km, [TrustAll], sr);
-        };
-    });
-
-    // HttpsURLConnection / HostnameVerifier
-    safe('HostnameVerifier hook', function () {
-        var verify = HostnameVerifier.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession');
-        verify.implementation = function () {
-            return true;
-        };
-    });
+    // NOTE: no SSLContext.init hook — forcing a plain X509TrustManager into every
+    // SSLContext causes ClassCastException for code expecting X509ExtendedTrustManager
+    // (SslUtils.getDefaultExtendedTrustManager, Conscrypt, OkHttp). Trust is instead
+    // relaxed in the concrete checkServerTrusted hooks below.
 
     safe('HttpsURLConnection hook', function () {
         var Verifier = null;
@@ -111,53 +77,11 @@ Java.perform(function () {
         return Java.use('java.util.Arrays').asList(chain);
     }
 
-    // Hook concrete implementations of X509TrustManager (interface hooks do not
-    // intercept ART's concrete-class dispatch). Walks loaded classes and hooks
-    // every non-abstract subclass found, now and periodically for late-loaded ones.
-    var hookedTMClasses = {};
-    function hookLoadedTrustManagers() {
-        Java.enumerateLoadedClasses({
-            onMatch: function (clsName) {
-                if (hookedTMClasses[clsName]) return;
-                if (clsName.indexOf('com.android.org.conscrypt') >= 0) return; // handled by TrustManagerImpl
-                var C;
-                try { C = Java.use(clsName); } catch (e) { return; }
-                try {
-                    if (!C.class.isAssignableFrom) return;
-                } catch (e) {}
-                var isTM = false;
-                try {
-                    isTM = X509TrustManager.class.isAssignableFrom(C.class);
-                } catch (e) {
-                    return;
-                }
-                if (!isTM) return;
-                hookedTMClasses[clsName] = true;
-                var sigs = [
-                    ['java.security.cert.X509Certificate[]', 'java.lang.String'],
-                    ['java.security.cert.X509Certificate[]', 'java.lang.String', 'java.net.Socket'],
-                    ['java.security.cert.X509Certificate[]', 'java.lang.String', 'javax.net.ssl.SSLEngine']
-                ];
-                ['checkServerTrusted', 'checkClientTrusted'].forEach(function (m) {
-                    sigs.forEach(function (sig) {
-                        try {
-                            var fn = C[m];
-                            if (!fn) return;
-                            var ov = fn.overload.apply(fn, sig);
-                            ov.implementation = function () {
-                                return undefined;
-                            };
-                        } catch (e) {}
-                    });
-                });
-                log('Hooked concrete TrustManager: ' + clsName);
-            },
-            onComplete: function () {}
-        });
-    }
-    safe('enumerate loaded TrustManagers', hookLoadedTrustManagers);
-    var tmTimer = setInterval(function () { safe('tm timer', hookLoadedTrustManagers); }, 2000);
-    setTimeout(function () { clearInterval(tmTimer); }, 20000);
+    // Hook concrete implementations of X509TrustManager.
+    // IMPORTANT: never call Java.enumerateLoadedClasses + Java.use() on the
+    // whole class list here — it freezes the app's main thread (ANR, UI stuck).
+    // The known concrete trust managers in this app are hooked explicitly in
+    // section 3; connscrypt TrustManagerImpl is hooked below.
 
     // ------------------------------------------------------------------
     // 2. OkHttp3 CertificatePinner
@@ -364,20 +288,6 @@ Java.perform(function () {
         } else {
             log('Context not ready; SPP_SDK_NET_PASS_SSL_PIN not set (certmanager.e hook covers it)');
         }
-    });
-
-    // 3i. Diagnostic: log TLS handshake failures so "Network Error" can be traced
-    safe('SSLSocket.startHandshake diagnostic', function () {
-        var SSLSocket = Java.use('javax.net.ssl.SSLSocket');
-        var hs = SSLSocket.startHandshake;
-        hs.implementation = function () {
-            try {
-                return hs.call(this);
-            } catch (e) {
-                log('startHandshake failed: ' + e);
-                throw e;
-            }
-        };
     });
 
     log('All Java SSL hooks installed');
