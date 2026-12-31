@@ -67,36 +67,9 @@ Java.perform(function () {
         TrustAll = TrustAllImpl.$new();
     });
 
-    // Hook X509TrustManager (interface) — covers callers that go through the interface
-    safe('X509TrustManager hook', function () {
-        var overloads = [
-            ['checkServerTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String']],
-            ['checkClientTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String']]
-        ];
-        overloads.forEach(function (o) {
-            X509TrustManager[o[0]].overload.apply(X509TrustManager[o[0]], o[1]).implementation = function () {
-                return undefined;
-            };
-        });
-    });
-
-    // Extended variants: (chain, authType, Socket) and (chain, authType, SSLEngine)
-    safe('X509ExtendedTrustManager hook', function () {
-        var sigs = [
-            ['checkServerTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'java.net.Socket']],
-            ['checkServerTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'javax.net.ssl.SSLEngine']],
-            ['checkClientTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'java.net.Socket']],
-            ['checkClientTrusted', ['java.security.cert.X509Certificate[]', 'java.lang.String', 'javax.net.ssl.SSLEngine']]
-        ];
-        sigs.forEach(function (s) {
-            var ov = X509ExtendedTrustManager[s[0]].overload.apply(X509ExtendedTrustManager[s[0]], s[1]);
-            ov.implementation = function () {
-                return undefined;
-            };
-        });
-    });
-
-    // Force SSLContext.init to always use our trust-all manager
+    // Force SSLContext.init to always use our trust-all manager.
+    // Also give TrustAll an X509ExtendedTrustManager implementation so that
+    // contexts/OkHttp builders expecting extended methods work.
     safe('SSLContext.init hook', function () {
         if (!TrustAll) return;
         var init1 = SSLContext.init.overload(
@@ -131,6 +104,60 @@ Java.perform(function () {
         };
         HttpsURLConnection.setDefaultHostnameVerifier.implementation = function () {};
     });
+
+    // Helper: wrap a JS array of X509Certificate into a java.util.List.
+    // `chain` is already a Java X509Certificate[]; convert via java.util.Arrays.
+    function certList(chain) {
+        return Java.use('java.util.Arrays').asList(chain);
+    }
+
+    // Hook concrete implementations of X509TrustManager (interface hooks do not
+    // intercept ART's concrete-class dispatch). Walks loaded classes and hooks
+    // every non-abstract subclass found, now and periodically for late-loaded ones.
+    var hookedTMClasses = {};
+    function hookLoadedTrustManagers() {
+        Java.enumerateLoadedClasses({
+            onMatch: function (clsName) {
+                if (hookedTMClasses[clsName]) return;
+                if (clsName.indexOf('com.android.org.conscrypt') >= 0) return; // handled by TrustManagerImpl
+                var C;
+                try { C = Java.use(clsName); } catch (e) { return; }
+                try {
+                    if (!C.class.isAssignableFrom) return;
+                } catch (e) {}
+                var isTM = false;
+                try {
+                    isTM = X509TrustManager.class.isAssignableFrom(C.class);
+                } catch (e) {
+                    return;
+                }
+                if (!isTM) return;
+                hookedTMClasses[clsName] = true;
+                var sigs = [
+                    ['java.security.cert.X509Certificate[]', 'java.lang.String'],
+                    ['java.security.cert.X509Certificate[]', 'java.lang.String', 'java.net.Socket'],
+                    ['java.security.cert.X509Certificate[]', 'java.lang.String', 'javax.net.ssl.SSLEngine']
+                ];
+                ['checkServerTrusted', 'checkClientTrusted'].forEach(function (m) {
+                    sigs.forEach(function (sig) {
+                        try {
+                            var fn = C[m];
+                            if (!fn) return;
+                            var ov = fn.overload.apply(fn, sig);
+                            ov.implementation = function () {
+                                return undefined;
+                            };
+                        } catch (e) {}
+                    });
+                });
+                log('Hooked concrete TrustManager: ' + clsName);
+            },
+            onComplete: function () {}
+        });
+    }
+    safe('enumerate loaded TrustManagers', hookLoadedTrustManagers);
+    var tmTimer = setInterval(function () { safe('tm timer', hookLoadedTrustManagers); }, 2000);
+    setTimeout(function () { clearInterval(tmTimer); }, 20000);
 
     // ------------------------------------------------------------------
     // 2. OkHttp3 CertificatePinner
@@ -173,14 +200,56 @@ Java.perform(function () {
     // Conscrypt TrustManagerImpl (network security config pinning)
     safe('TrustManagerImpl hook', function () {
         var TMI = Java.use('com.android.org.conscrypt.TrustManagerImpl');
-        var verifyChain = TMI.verifyChain.overload(
-            'java.util.List', 'java.util.List', 'java.lang.String', 'boolean', '[B', '[B');
-        verifyChain.implementation = function (chain, ...rest) {
-            return chain;
-        };
+        // NOTE: checkServerTrusted(chain, authType, host) returns List<X509Certificate>,
+        // NOT the array. Returning the array breaks the handshake (ClassCastException ->
+        // SSLHandshakeException -> "Network Error" in RN). Return a proper List.
         var checkServerTrusted = TMI.checkServerTrusted.overload(
             'java.security.cert.X509Certificate[]', 'java.lang.String', 'java.lang.String');
         checkServerTrusted.implementation = function (chain, authType, host) {
+            return certList(chain);
+        };
+        try {
+            var verifyChain = TMI.verifyChain.overload(
+                'java.util.List', 'java.util.List', 'java.lang.String', 'boolean', '[B', '[B');
+            verifyChain.implementation = function (chain, ...rest) {
+                return chain;
+            };
+        } catch (e) { /* signature varies by Android version */ }
+    });
+
+    // android.net.http.X509TrustManagerExtensions — used by OkHttp's
+    // AndroidCertificateChainCleaner (called on every TLS handshake to clean chains)
+    safe('X509TrustManagerExtensions hook', function () {
+        var XTME = Java.use('android.net.http.X509TrustManagerExtensions');
+        var cst = XTME.checkServerTrusted.overload(
+            'java.security.cert.X509Certificate[]', 'java.lang.String', 'java.lang.String');
+        cst.implementation = function (chain, authType, host) {
+            return certList(chain);
+        };
+    });
+
+    // OkHttp hostname verifier concrete implementation
+    safe('OkHostnameVerifier hook', function () {
+        var V = Java.use('okhttp3.internal.tls.OkHostnameVerifier');
+        V.verify.overload('java.lang.String', 'javax.net.ssl.SSLSession').implementation = function () {
+            return true;
+        };
+        try {
+            V.verify.overload('java.lang.String', 'java.security.cert.X509Certificate').implementation = function () {
+                return true;
+            };
+        } catch (e) {}
+        try {
+            V.verifyIpAddress.overload('java.lang.String', 'java.security.cert.X509Certificate').implementation = function () {
+                return true;
+            };
+        } catch (e) {}
+    });
+
+    // OkHttp CertificateChainCleaner: all implementations return the peer chain as-is
+    safe('OkHttp CertificateChainCleaner.clean', function () {
+        var CCC = Java.use('okhttp3.internal.tls.CertificateChainCleaner');
+        CCC.clean.overload('java.util.List', 'java.lang.String').implementation = function (chain, host) {
             return chain;
         };
     });
@@ -227,9 +296,28 @@ Java.perform(function () {
     // 3c. SPP SDK net CerHelper / SeabankAuthProvider pin check
     safe('CerHelper.innerCheckServerTrusted', function () {
         hookTM('com.shopee.bke.biz.spp.sdk.net.CerHelper', 'innerCheckServerTrusted', [TM_CHAIN, TM_AUTH]);
+        // concrete trust managers created by CerHelper
+        ['com.shopee.bke.biz.spp.sdk.net.CerHelper$1', 'com.shopee.bke.biz.spp.sdk.net.CerHelper$2'].forEach(function (cn) {
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'java.net.Socket']);
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'javax.net.ssl.SSLEngine']);
+        });
     });
     safe('SeabankAuthProvider.innerCheckServerTrusted', function () {
         hookTM('com.shopee.bke.biz.twoway.auth.SeabankAuthProvider', 'innerCheckServerTrusted', [TM_CHAIN, TM_AUTH]);
+        ['com.shopee.bke.biz.twoway.auth.SeabankAuthProvider$a', 'com.shopee.bke.biz.twoway.auth.SeabankAuthProvider$b'].forEach(function (cn) {
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'java.net.Socket']);
+            hookTM(cn, 'checkServerTrusted', [TM_CHAIN, TM_AUTH, 'javax.net.ssl.SSLEngine']);
+        });
+    });
+
+    // 3c-bis. Obfuscated SHPSSDK / SHPSSDKBANK trust managers
+    safe('shpssdk trust managers', function () {
+        hookTM('com.shopee.shpssdk.wvuvuuuwu.vuuuuwwuu.wvuvvwwuw.vuuuwuwvw$wvvuwuuvu',
+            'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
+        hookTM('com.shopee.shpssdkbank.uvwuvwvwv.uvuuvwwuv.wvuuuvwuw.wuwwuwuvu$uwuuwuvvw',
+            'checkServerTrusted', [TM_CHAIN, TM_AUTH]);
     });
 
     // 3d. Shopee app network keymanagers (a, d)
@@ -276,6 +364,20 @@ Java.perform(function () {
         } else {
             log('Context not ready; SPP_SDK_NET_PASS_SSL_PIN not set (certmanager.e hook covers it)');
         }
+    });
+
+    // 3i. Diagnostic: log TLS handshake failures so "Network Error" can be traced
+    safe('SSLSocket.startHandshake diagnostic', function () {
+        var SSLSocket = Java.use('javax.net.ssl.SSLSocket');
+        var hs = SSLSocket.startHandshake;
+        hs.implementation = function () {
+            try {
+                return hs.call(this);
+            } catch (e) {
+                log('startHandshake failed: ' + e);
+                throw e;
+            }
+        };
     });
 
     log('All Java SSL hooks installed');
